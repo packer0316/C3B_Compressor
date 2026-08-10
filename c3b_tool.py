@@ -630,6 +630,22 @@ def human(n):
     return "%d" % n
 
 
+def write_atomic(path, data):
+    """先寫同資料夾的暫存檔,成功後才原子替換目標檔。
+    寫入中途失敗(磁碟滿、拔碟)不會留下半毀的目標檔,對 --in-place 尤其重要。"""
+    tmp = path + ".tmp~"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def cmd_info(path):
     data = open(path, "rb").read()
     if data[:2] == b"\x1f\x8b":
@@ -761,16 +777,13 @@ def process_file(path, args):
     if args.gzip:
         gz_data = gzip.compress(out_data, compresslevel=9, mtime=0)
         gz_path = out_path + ".gz"
-        with open(gz_path, "wb") as f:
-            f.write(gz_data)
+        write_atomic(gz_path, gz_data)
         results.append((gz_path, len(gz_data)))
         if args.keep_plain:
-            with open(out_path, "wb") as f:
-                f.write(out_data)
+            write_atomic(out_path, out_data)
             results.append((out_path, len(out_data)))
     else:
-        with open(out_path, "wb") as f:
-            f.write(out_data)
+        write_atomic(out_path, out_data)
         results.append((out_path, len(out_data)))
 
     for p, size in results:

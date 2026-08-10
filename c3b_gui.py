@@ -22,7 +22,7 @@ from tkinter import ttk, filedialog, messagebox
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from c3b_tool import (
     parse_c3b, serialize_c3b, reduce_animation, quantize_floats, quantize_tuple,
-    quat_normalize, strip_attributes, verify_animation, human,
+    quat_normalize, strip_attributes, verify_animation, human, write_atomic,
     Animation, NodeAnim, TYPE_MESHSKIN, TYPE_NAMES, BLEND_ATTRS,
 )
 
@@ -134,16 +134,13 @@ def compress_file(path, opt):
     outputs = []
     if opt.get("gzip"):
         gz = gzip.compress(out_data, compresslevel=9, mtime=0)
-        with open(out_path + ".gz", "wb") as f:
-            f.write(gz)
+        write_atomic(out_path + ".gz", gz)
         outputs.append((out_path + ".gz", len(gz)))
         if opt.get("keep_plain"):
-            with open(out_path, "wb") as f:
-                f.write(out_data)
+            write_atomic(out_path, out_data)
             outputs.append((out_path, len(out_data)))
     else:
-        with open(out_path, "wb") as f:
-            f.write(out_data)
+        write_atomic(out_path, out_data)
         outputs.append((out_path, len(out_data)))
 
     for p, size in outputs:
@@ -151,6 +148,15 @@ def compress_file(path, opt):
                                               100.0 * size / len(orig)))
     return {"ok": True, "logs": logs, "orig_size": len(orig),
             "final_size": outputs[0][1], "outputs": outputs}
+
+
+def _mp_compress(path, opt):
+    """單檔壓縮的子處理程序進入點:把例外轉成可序列化的結果,方便跨程序回傳。"""
+    try:
+        return compress_file(path, opt)
+    except Exception:
+        err = traceback.format_exc(limit=2).strip().splitlines()[-1]
+        return {"ok": False, "error": err}
 
 
 def build_info_text(path):
@@ -185,6 +191,112 @@ def build_info_text(path):
     return "\n".join(lines)
 
 
+# ====================================================== Windows 拖放支援
+# 純標準庫實作:透過 Win32 WM_DROPFILES,把視窗(含所有子元件)註冊為拖放目標。
+# 非 Windows 平台或掛載失敗時自動停用,不影響其他功能。
+
+def enable_windows_drop(root, on_drop):
+    """root: tk.Tk,on_drop(paths:list[str]) 會在 Tk 主執行緒被呼叫。回傳是否成功。
+
+    作法:對視窗(含所有 Tk 子視窗)呼叫 DragAcceptFiles,再以傳統
+    SetWindowLongPtr 子類別化攔截 WM_DROPFILES,其餘訊息用 CallWindowProc
+    交還原本的視窗程序。"""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        shell32 = ctypes.windll.shell32
+
+        WM_DROPFILES = 0x0233
+        GWL_WNDPROC = -4
+        LRESULT = ctypes.c_ssize_t
+        WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT,
+                                     wintypes.WPARAM, wintypes.LPARAM)
+
+        user32.GetParent.restype = wintypes.HWND
+        user32.GetParent.argtypes = (wintypes.HWND,)
+        user32.CallWindowProcW.restype = LRESULT
+        user32.CallWindowProcW.argtypes = (ctypes.c_void_p, wintypes.HWND,
+                                           wintypes.UINT, wintypes.WPARAM,
+                                           wintypes.LPARAM)
+        shell32.DragAcceptFiles.argtypes = (wintypes.HWND, wintypes.BOOL)
+        shell32.DragQueryFileW.argtypes = (wintypes.HANDLE, wintypes.UINT,
+                                           wintypes.LPWSTR, wintypes.UINT)
+        shell32.DragQueryFileW.restype = wintypes.UINT
+        shell32.DragFinish.argtypes = (wintypes.HANDLE,)
+
+        if ctypes.sizeof(ctypes.c_void_p) == 8:
+            set_wndproc = user32.SetWindowLongPtrW
+        else:
+            set_wndproc = user32.SetWindowLongW
+        set_wndproc.restype = ctypes.c_void_p
+        set_wndproc.argtypes = (wintypes.HWND, ctypes.c_int, WNDPROC)
+
+        old_procs = {}  # hwnd -> 原本的 wndproc 指標
+
+        def _handle(hwnd, msg, wparam, lparam):
+            if msg == WM_DROPFILES:
+                hdrop = wintypes.HANDLE(wparam)
+                n = shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0)
+                paths = []
+                for i in range(n):
+                    ln = shell32.DragQueryFileW(hdrop, i, None, 0)
+                    buf = ctypes.create_unicode_buffer(ln + 1)
+                    shell32.DragQueryFileW(hdrop, i, buf, ln + 1)
+                    paths.append(buf.value)
+                shell32.DragFinish(hdrop)
+                if paths:
+                    root.after_idle(on_drop, paths)
+                return 0
+            return user32.CallWindowProcW(old_procs[hwnd], hwnd, msg,
+                                          wparam, lparam)
+
+        proc = WNDPROC(_handle)
+        # 保留引用,避免 callback 被 GC 後留下懸空指標(累加,不可覆寫:
+        # 若重複掛鉤,舊 proc 仍在 wndproc 鏈上,被回收會直接當機)
+        if not hasattr(root, "_drop_proc_refs"):
+            root._drop_proc_refs = []
+        root._drop_proc_refs.append(proc)
+
+        # Tk 在 Windows 上每個 widget 都是獨立子視窗,全部掛上才能整窗拖放
+        top = user32.GetParent(root.winfo_id())
+        hwnds = {top, root.winfo_id()}
+        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        user32.EnumChildWindows.argtypes = (wintypes.HWND, WNDENUMPROC, wintypes.LPARAM)
+
+        def _collect(h, _l):
+            hwnds.add(h)
+            return True
+        enum_cb = WNDENUMPROC(_collect)
+        user32.EnumChildWindows(top, enum_cb, 0)
+
+        # 若程式以系統管理員執行,預設會擋掉一般權限來源的拖放訊息,這裡放行
+        try:
+            user32.ChangeWindowMessageFilterEx.argtypes = (
+                wintypes.HWND, wintypes.UINT, wintypes.DWORD, ctypes.c_void_p)
+            for h in hwnds:
+                if not h:
+                    continue
+                for m in (WM_DROPFILES, 0x0049, 0x004A):
+                    user32.ChangeWindowMessageFilterEx(h, m, 1, None)
+        except Exception:
+            pass
+
+        for h in hwnds:
+            if not h:
+                continue
+            shell32.DragAcceptFiles(h, True)
+            old = set_wndproc(h, GWL_WNDPROC, proc)
+            if old:
+                old_procs[h] = old
+        return bool(old_procs)
+    except Exception:
+        return False
+
+
 # ================================================================== UI
 
 class App(tk.Tk):
@@ -196,6 +308,8 @@ class App(tk.Tk):
         self.configure(bg=BG)
 
         self._files = {}          # tree iid -> path
+        self._meta = {}           # tree iid -> dict(size, out, ratio, status) 供排序用
+        self._sort = None         # (欄位, 是否遞減) or None
         self._queue = queue.Queue()
         self._running = False
         self._cancel = threading.Event()
@@ -204,6 +318,7 @@ class App(tk.Tk):
         self._build_style()
         self._build_ui()
         self.after(100, self._poll)
+        self.after(200, self._setup_dnd)
 
     # ---------------------------------------------------------- style
     def _build_style(self):
@@ -254,18 +369,21 @@ class App(tk.Tk):
         hin = ttk.Frame(header, style="Header.TFrame")
         hin.pack(fill="x", padx=18, pady=12)
         ttk.Label(hin, text="C3B Compress", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(hin, text="Cocos2d-x 3D 模型壓縮工具 — 關鍵幀精簡 · 浮點量化 · 屬性移除 · gzip",
+        ttk.Label(hin, text="Cocos2d-x 3D 模型壓縮工具 — 關鍵幀精簡 · 浮點量化 · 屬性移除 · gzip"
+                            " ｜ 可直接拖曳檔案或資料夾進視窗",
                   style="Sub.TLabel").pack(anchor="w")
 
         body = ttk.Frame(self)
         body.pack(fill="both", expand=True, padx=12, pady=10)
 
-        # ---- 右側:選項面板 ----
+        # ---- 右側:選項面板(設定區可捲動,底部按鈕固定)----
         right = ttk.Frame(body, style="Panel.TFrame")
         right.pack(side="right", fill="y", padx=(10, 0))
-        right.configure(width=320)
+        right.configure(width=336)
         right.pack_propagate(False)
+        self._opt_root = right
         self._build_options(right)
+        self.bind_all("<MouseWheel>", self._on_panel_wheel, add="+")
 
         # ---- 左側 ----
         left = ttk.Frame(body)
@@ -282,17 +400,20 @@ class App(tk.Tk):
         self.count_lbl = ttk.Label(bar, text="0 個檔案", style="Muted.TLabel")
         self.count_lbl.pack(side="right")
 
-        # 檔案清單
-        cols = ("size", "status", "out", "ratio")
+        # 檔案清單(點欄位標題可排序)
+        cols = ("dir", "size", "status", "out", "ratio")
         wrap = ttk.Frame(left, style="Panel.TFrame")
         wrap.pack(fill="both", expand=True)
         self.tree = ttk.Treeview(wrap, columns=cols, show="tree headings", selectmode="extended")
-        self.tree.heading("#0", text="檔案", anchor="w")
-        self.tree.heading("size", text="原始大小", anchor="e")
-        self.tree.heading("status", text="狀態", anchor="center")
-        self.tree.heading("out", text="輸出大小", anchor="e")
-        self.tree.heading("ratio", text="壓縮率", anchor="e")
-        self.tree.column("#0", width=380, anchor="w")
+        self._headings = {"#0": "檔案", "dir": "位置", "size": "原始大小",
+                          "status": "狀態", "out": "輸出大小", "ratio": "壓縮率"}
+        anchors = {"#0": "w", "dir": "w", "size": "e", "status": "center",
+                   "out": "e", "ratio": "e"}
+        for cid, txt in self._headings.items():
+            self.tree.heading(cid, text=txt, anchor=anchors[cid],
+                              command=lambda c=cid: self._sort_by(c))
+        self.tree.column("#0", width=260, anchor="w")
+        self.tree.column("dir", width=250, anchor="w")
         self.tree.column("size", width=90, anchor="e", stretch=False)
         self.tree.column("status", width=90, anchor="center", stretch=False)
         self.tree.column("out", width=90, anchor="e", stretch=False)
@@ -306,6 +427,13 @@ class App(tk.Tk):
         self.tree.tag_configure("run", foreground=RUN_BLUE)
         self.tree.bind("<Double-1>", lambda e: self.show_info())
         self.tree.bind("<Delete>", lambda e: self.remove_selected())
+        self.tree.bind("<Control-a>", self._select_all)
+
+        # 清單為空時的拖放提示(蓋在 Treeview 上,加入檔案後隱藏)
+        self.hint = tk.Canvas(self.tree, bg=PANEL, highlightthickness=0,
+                              width=460, height=210, cursor="hand2")
+        self._draw_hint()
+        self.hint.bind("<Button-1>", lambda e: self.add_files())
 
         # 進度列
         prow = ttk.Frame(left)
@@ -329,7 +457,83 @@ class App(tk.Tk):
         self.log.tag_configure("ok", foreground="#4ade80")
         self.log.tag_configure("head", foreground="#93c5fd", font=(MONO, 9, "bold"))
 
+        self._update_count()
+
+    def _draw_hint(self):
+        c = self.hint
+        c.create_rectangle(12, 12, 448, 198, dash=(6, 4), outline="#cbd5e1", width=2)
+        gray = "#94a3b8"
+        cx, cy = 230, 72
+        c.create_line(cx, cy + 18, cx, cy - 20, width=4, fill=gray, capstyle="round")
+        c.create_line(cx - 13, cy - 6, cx, cy - 22, cx + 13, cy - 6,
+                      width=4, fill=gray, capstyle="round", joinstyle="round")
+        c.create_line(cx - 26, cy + 12, cx - 26, cy + 30, cx + 26, cy + 30,
+                      cx + 26, cy + 12,
+                      width=4, fill=gray, capstyle="round", joinstyle="round")
+        c.create_text(230, 132, text="拖曳 .c3b 檔案或資料夾到這裡",
+                      font=(FONT, 13, "bold"), fill="#475569")
+        c.create_text(230, 160, text="子資料夾會自動遞迴掃描 · 點擊此處也可選擇檔案",
+                      font=(FONT, 10), fill=MUTED)
+
+    def _select_all(self, _event=None):
+        self.tree.selection_set(self.tree.get_children())
+        return "break"
+
+    # ------------------------------------------------------------- 拖放
+    def _setup_dnd(self):
+        if getattr(self, "_dnd_ok", False):
+            return  # 已掛鉤過,重複子類別化會讓舊 wndproc 鏈失效
+        self._dnd_ok = enable_windows_drop(self, self._on_drop)
+        if self._dnd_ok:
+            self._append_log("拖放已啟用:可直接把 .c3b 檔案或資料夾拖進視窗")
+
+    def _on_drop(self, paths):
+        if self._running:
+            self._append_log("[提示] 壓縮進行中,已忽略拖曳載入", "err")
+            return
+        files, skipped = self._scan_paths(paths)
+        added = self._add(files)
+        if not files and not skipped:
+            self._append_log("拖曳載入:找不到 .c3b 檔案", "err")
+            return
+        msg = "拖曳載入:加入 %d 個檔案" % added
+        extras = []
+        dup = len(files) - added
+        if dup > 0:
+            extras.append("重複 %d" % dup)
+        if skipped:
+            extras.append("略過非 c3b %d" % skipped)
+        if extras:
+            msg += "(%s)" % ",".join(extras)
+        self._append_log(msg, None if added else "err")
+
     def _build_options(self, panel):
+        # 底部固定按鈕列:視窗再小也看得到
+        btns = ttk.Frame(panel, style="Panel.TFrame")
+        btns.pack(side="bottom", fill="x")
+        self.start_btn = ttk.Button(btns, text="▶  開始壓縮", style="Accent.TButton",
+                                    command=self.start)
+        self.start_btn.pack(fill="x", padx=12, pady=(8, 4))
+        self.stop_btn = ttk.Button(btns, text="■  停止", style="Stop.TButton",
+                                   command=self._cancel.set, state="disabled")
+        self.stop_btn.pack(fill="x", padx=12, pady=(0, 6))
+        ttk.Button(btns, text="開啟輸出位置", command=self.open_outdir).pack(
+            fill="x", padx=12, pady=(0, 12))
+
+        # 上方設定區:放進 Canvas 讓它可以垂直捲動
+        self._opt_canvas = tk.Canvas(panel, bg=PANEL, highlightthickness=0, bd=0)
+        osb = ttk.Scrollbar(panel, orient="vertical", command=self._opt_canvas.yview)
+        self._opt_canvas.configure(yscrollcommand=osb.set)
+        osb.pack(side="right", fill="y")
+        self._opt_canvas.pack(side="left", fill="both", expand=True)
+        inner = ttk.Frame(self._opt_canvas, style="Panel.TFrame")
+        item = self._opt_canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>", lambda e: self._opt_canvas.configure(
+            scrollregion=self._opt_canvas.bbox("all")))
+        self._opt_canvas.bind("<Configure>", lambda e: self._opt_canvas.itemconfigure(
+            item, width=e.width))
+        panel = inner  # 以下所有設定群組都放進捲動區
+
         pad = dict(fill="x", padx=12, pady=(0, 8))
 
         ttk.Label(panel, text="壓縮設定", style="P.TLabel",
@@ -394,7 +598,7 @@ class App(tk.Tk):
                         variable=self.var_verify, style="P.TCheckbutton").pack(anchor="w", padx=8, pady=1)
 
         ttk.Label(f4, text="輸出位置", style="P.TLabel").pack(anchor="w", padx=8, pady=(8, 1))
-        self.var_outmode = tk.StringVar(value="suffix")
+        self.var_outmode = tk.StringVar(value="inplace")
         ttk.Radiobutton(f4, text="同資料夾,檔名加 .opt", value="suffix",
                         variable=self.var_outmode, style="P.TRadiobutton").pack(anchor="w", padx=8)
         ttk.Radiobutton(f4, text="覆寫原檔(請先備份!)", value="inplace",
@@ -407,14 +611,17 @@ class App(tk.Tk):
         ttk.Entry(rowd, textvariable=self.var_outdir, width=14).pack(side="left", fill="x", expand=True, padx=4)
         ttk.Button(rowd, text="…", width=3, command=self.pick_outdir).pack(side="left")
 
-        # 開始
-        self.start_btn = ttk.Button(panel, text="▶  開始壓縮", style="Accent.TButton",
-                                    command=self.start)
-        self.start_btn.pack(fill="x", padx=12, pady=(6, 4))
-        self.stop_btn = ttk.Button(panel, text="■  停止", style="Stop.TButton",
-                                   command=self._cancel.set, state="disabled")
-        self.stop_btn.pack(fill="x", padx=12, pady=(0, 6))
-        ttk.Button(panel, text="開啟輸出位置", command=self.open_outdir).pack(fill="x", padx=12, pady=(0, 12))
+    def _on_panel_wheel(self, event):
+        """滑鼠停在右側面板上時,滾輪捲動設定區(Spinbox 上讓給原本的調值行為)"""
+        try:
+            w = self.winfo_containing(event.x_root, event.y_root)
+        except Exception:
+            return
+        if w is None or isinstance(w, ttk.Spinbox):
+            return
+        path, root_path = str(w), str(self._opt_root)
+        if path == root_path or path.startswith(root_path + "."):
+            self._opt_canvas.yview_scroll(-2 if event.delta > 0 else 2, "units")
 
     # ------------------------------------------------------ 檔案清單操作
     def add_files(self):
@@ -423,27 +630,54 @@ class App(tk.Tk):
         self._add(paths)
 
     def add_folder(self):
-        d = filedialog.askdirectory(title="選擇資料夾(遞迴搜尋 *.c3b)")
+        d = filedialog.askdirectory(title="選擇資料夾(含子資料夾遞迴搜尋 *.c3b)")
         if not d:
             return
-        found = []
-        for root, _, names in os.walk(d):
-            found += [os.path.join(root, n) for n in names if n.lower().endswith(".c3b")]
+        found, _ = self._scan_paths([d])
         if not found:
-            messagebox.showinfo("加入資料夾", "此資料夾內找不到 .c3b 檔")
-        self._add(sorted(found))
+            messagebox.showinfo("加入資料夾", "此資料夾(含子資料夾)找不到 .c3b 檔")
+        self._add(found)
+
+    @staticmethod
+    def _scan_paths(paths):
+        """檔案/資料夾混合輸入 → (c3b 檔案清單, 略過的非 c3b 檔數)。資料夾遞迴到底。"""
+        files, skipped = [], 0
+        for p in paths:
+            p = os.path.normpath(p)
+            if os.path.isdir(p):
+                for root, _, names in os.walk(p):
+                    files += [os.path.join(root, n) for n in names
+                              if n.lower().endswith(".c3b")]
+            elif os.path.isfile(p):
+                if p.lower().endswith(".c3b"):
+                    files.append(p)
+                else:
+                    skipped += 1
+        return sorted(files), skipped
 
     def _add(self, paths):
         existing = set(self._files.values())
+        added = 0
         for p in paths:
             p = os.path.normpath(p)
             if p in existing or not os.path.isfile(p):
                 continue
+            try:
+                size = os.path.getsize(p)
+            except OSError:
+                continue
             iid = self.tree.insert("", "end", text=" " + os.path.basename(p),
-                                   values=(human(os.path.getsize(p)), "待處理", "", ""))
+                                   values=(os.path.dirname(p), human(size),
+                                           "待處理", "", ""))
             self._files[iid] = p
+            self._meta[iid] = {"size": size, "out": None, "ratio": None,
+                               "status": "待處理"}
             existing.add(p)
+            added += 1
+        if added and self._sort:
+            self._apply_sort()
         self._update_count()
+        return added
 
     def remove_selected(self):
         if self._running:
@@ -451,6 +685,7 @@ class App(tk.Tk):
         for iid in self.tree.selection():
             self.tree.delete(iid)
             self._files.pop(iid, None)
+            self._meta.pop(iid, None)
         self._update_count()
 
     def clear_all(self):
@@ -458,10 +693,52 @@ class App(tk.Tk):
             return
         self.tree.delete(*self.tree.get_children())
         self._files.clear()
+        self._meta.clear()
         self._update_count()
 
     def _update_count(self):
-        self.count_lbl.configure(text="%d 個檔案" % len(self._files))
+        total = sum(m["size"] for m in self._meta.values())
+        txt = "%d 個檔案" % len(self._files)
+        if total:
+            txt += " · 共 %s" % human(total)
+        self.count_lbl.configure(text=txt)
+        if self._files:
+            self.hint.place_forget()
+        else:
+            self.hint.place(relx=0.5, rely=0.45, anchor="center")
+
+    # ------------------------------------------------------------- 排序
+    def _sort_by(self, col):
+        reverse = bool(self._sort and self._sort[0] == col and not self._sort[1])
+        self._sort = (col, reverse)
+        self._apply_sort()
+
+    def _apply_sort(self):
+        col, reverse = self._sort
+        status_order = {"待處理": 0, "排隊中": 1, "處理中…": 2, "已取消": 3,
+                        "完成": 4, "失敗": 5}
+
+        def key(iid):
+            m = self._meta[iid]
+            p = self._files[iid]
+            if col == "#0":
+                return os.path.basename(p).lower()
+            if col == "dir":
+                return os.path.dirname(p).lower()
+            if col == "size":
+                return m["size"]
+            if col == "out":
+                return -1 if m["out"] is None else m["out"]
+            if col == "ratio":
+                return float("inf") if m["ratio"] is None else m["ratio"]
+            return status_order.get(m["status"], 9)
+
+        for pos, iid in enumerate(sorted(self._files, key=key, reverse=reverse)):
+            self.tree.move(iid, "", pos)
+        for cid, txt in self._headings.items():
+            if cid == col:
+                txt += " ▼" if reverse else " ▲"
+            self.tree.heading(cid, text=txt)
 
     def pick_outdir(self):
         d = filedialog.askdirectory(title="選擇輸出資料夾")
@@ -548,38 +825,92 @@ class App(tk.Tk):
         self.summary_lbl.configure(text="")
         items = [(iid, path) for iid, path in self._files.items()]
         for iid, _ in items:
-            self.tree.item(iid, values=(self.tree.set(iid, "size"), "待處理", "", ""), tags=())
+            m = self._meta[iid]
+            m.update(status="排隊中", out=None, ratio=None)
+            self.tree.set(iid, "status", "排隊中")
+            self.tree.set(iid, "out", "")
+            self.tree.set(iid, "ratio", "")
+            self.tree.item(iid, tags=())
         threading.Thread(target=self._worker, args=(items, opt), daemon=True).start()
 
     def _worker(self, items, opt):
-        done = 0
+        """派工執行緒:把壓縮丟到多個子處理程序並行(繞開 GIL,UI 不卡),
+        多處理程序不可用時退回本執行緒逐檔處理。"""
+        from concurrent.futures import ProcessPoolExecutor, as_completed
+
+        done = failed = cancelled = 0
         total_orig = total_final = 0
-        failed = 0
-        for idx, (iid, path) in enumerate(items):
-            if self._cancel.is_set():
-                self._queue.put(("log", "已停止(剩餘 %d 檔未處理)" % (len(items) - idx), "err"))
-                break
-            self._queue.put(("file", iid, "處理中…", "", "", "run"))
+        completed = set()
+        n_proc = max(1, min(len(items), (os.cpu_count() or 2) - 1))
+
+        def _apply(iid, path, res):
+            nonlocal done, failed, total_orig, total_final
+            completed.add(iid)
             self._queue.put(("log", "── %s" % path, "head"))
-            try:
-                r = compress_file(path, opt)
-                for line in r["logs"]:
-                    self._queue.put(("log", "   " + line, "err" if "警告" in line else None))
-                total_orig += r["orig_size"]
-                total_final += r["final_size"]
+            if res.get("ok"):
+                for line in res["logs"]:
+                    self._queue.put(("log", "   " + line,
+                                     "err" if "警告" in line else None))
+                total_orig += res["orig_size"]
+                total_final += res["final_size"]
                 done += 1
-                ratio = "%.1f%%" % (100.0 * r["final_size"] / r["orig_size"])
-                self._queue.put(("file", iid, "完成", human(r["final_size"]), ratio, "done"))
-                self._last_out_dir = os.path.dirname(r["outputs"][0][0])
-            except Exception:
+                self._queue.put(("file", iid, "完成", res["final_size"], "done"))
+                self._last_out_dir = os.path.dirname(res["outputs"][0][0])
+            else:
                 failed += 1
-                err = traceback.format_exc(limit=2).strip().splitlines()[-1]
-                self._queue.put(("log", "   [失敗] " + err, "err"))
-                self._queue.put(("file", iid, "失敗", "", "", "fail"))
-            self._queue.put(("progress", idx + 1))
+                self._queue.put(("log", "   [失敗] " + (res.get("error") or "未知錯誤"), "err"))
+                self._queue.put(("file", iid, "失敗", None, "fail"))
+
+        try:
+            if n_proc < 2:
+                raise RuntimeError("single")
+            with ProcessPoolExecutor(max_workers=n_proc) as ex:
+                futs = {ex.submit(_mp_compress, path, opt): (iid, path)
+                        for iid, path in items}
+                self._queue.put(("log", "以 %d 個處理程序並行壓縮 %d 個檔案"
+                                 % (n_proc, len(futs)), "head"))
+                stopping = False
+                prog = 0
+                for fut in as_completed(futs):
+                    if self._cancel.is_set() and not stopping:
+                        stopping = True
+                        n_left = sum(1 for f in futs if f.cancel())
+                        if n_left:
+                            self._queue.put(("log",
+                                "已停止:取消 %d 檔,執行中的檔案會跑完" % n_left, "err"))
+                    iid, path = futs[fut]
+                    prog += 1
+                    if fut.cancelled():
+                        cancelled += 1
+                        self._queue.put(("file", iid, "已取消", None, ""))
+                    else:
+                        try:
+                            res = fut.result()
+                        except Exception:
+                            res = {"ok": False, "error": traceback.format_exc(
+                                limit=1).strip().splitlines()[-1]}
+                        _apply(iid, path, res)
+                    self._queue.put(("progress", prog))
+        except Exception as e:
+            if not (isinstance(e, RuntimeError) and str(e) == "single"):
+                self._queue.put(("log",
+                    "[提示] 並行壓縮不可用(%s),改用單執行緒" % e, "err"))
+            remaining = [(iid, p) for iid, p in items if iid not in completed]
+            base = len(completed)
+            for idx, (iid, path) in enumerate(remaining):
+                if self._cancel.is_set():
+                    cancelled += len(remaining) - idx
+                    self._queue.put(("log",
+                        "已停止(剩餘 %d 檔未處理)" % (len(remaining) - idx), "err"))
+                    break
+                self._queue.put(("file", iid, "處理中…", None, "run"))
+                _apply(iid, path, _mp_compress(path, opt))
+                self._queue.put(("progress", base + idx + 1))
         summary = "完成 %d 檔" % done
         if failed:
             summary += ",失敗 %d 檔" % failed
+        if cancelled:
+            summary += ",取消 %d 檔" % cancelled
         if total_orig:
             summary += ":%s → %s(%.1f%%)" % (
                 human(total_orig), human(total_final), 100.0 * total_final / total_orig)
@@ -587,18 +918,28 @@ class App(tk.Tk):
 
     # ------------------------------------------------------------ poll
     def _poll(self):
+        logs = []
         try:
             while True:
                 msg = self._queue.get_nowait()
                 kind = msg[0]
                 if kind == "log":
-                    self._append_log(msg[1], msg[2] if len(msg) > 2 else None)
+                    logs.append((msg[1], msg[2] if len(msg) > 2 else None))
                 elif kind == "file":
-                    _, iid, status, out, ratio, tag = msg
+                    _, iid, status, out_size, tag = msg
                     if self.tree.exists(iid):
+                        m = self._meta.get(iid)
+                        if m is not None:
+                            m["status"] = status
+                            if out_size is not None:
+                                m["out"] = out_size
+                                m["ratio"] = (100.0 * out_size / m["size"]
+                                              if m["size"] else 0.0)
+                        if out_size is not None:
+                            self.tree.set(iid, "out", human(out_size))
+                            self.tree.set(iid, "ratio",
+                                          "%.1f%%" % (m["ratio"] if m else 0.0))
                         self.tree.set(iid, "status", status)
-                        self.tree.set(iid, "out", out)
-                        self.tree.set(iid, "ratio", ratio)
                         self.tree.item(iid, tags=(tag,) if tag else ())
                 elif kind == "progress":
                     self.progress.configure(value=msg[1])
@@ -607,9 +948,16 @@ class App(tk.Tk):
                     self.start_btn.configure(state="normal")
                     self.stop_btn.configure(state="disabled")
                     self.summary_lbl.configure(text=msg[1])
-                    self._append_log("═══ " + msg[1], "ok")
+                    logs.append(("═══ " + msg[1], "ok"))
         except queue.Empty:
             pass
+        if logs:
+            # 一次 tick 只做一次 Text 插入與捲動,大批次時 UI 才不會被日誌拖慢
+            self.log.configure(state="normal")
+            for text, tag in logs:
+                self.log.insert("end", text + "\n", (tag,) if tag else ())
+            self.log.see("end")
+            self.log.configure(state="disabled")
         self.after(100, self._poll)
 
     def _append_log(self, text, tag=None):
@@ -632,4 +980,8 @@ def main():
 
 
 if __name__ == "__main__":
+    # 子處理程序以 spawn 方式重新載入本模組,必須有 __main__ 保護;
+    # freeze_support 讓未來用 PyInstaller 打包也能正常派工
+    import multiprocessing
+    multiprocessing.freeze_support()
     main()

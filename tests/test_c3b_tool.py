@@ -266,9 +266,56 @@ def test_cli():
     print()
 
 
+def test_nan_animation():
+    """來源資料含 NaN 關鍵幀時(fbx-conv 匯出損壞),減幀/驗證不得崩潰。
+    迴歸:min(1.0, nan) 回傳 1.0 會讓 quat_slerp 除以零。"""
+    from c3b_tool import quat_slerp, nonfinite_anim_keys
+    print("== NaN 動畫資料 ==")
+    nan = float("nan")
+
+    try:
+        q = quat_slerp((nan, nan, nan, nan), (0.0, 0.0, 0.0, 1.0), 0.5)
+        check("quat_slerp 含 NaN 不崩潰", len(q) == 4)
+    except ZeroDivisionError:
+        check("quat_slerp 含 NaN 不崩潰", False, "ZeroDivisionError")
+
+    # 造一條含 NaN 的旋轉軌,跑完整減幀 + 誤差驗證流程
+    anim = Animation("nan_take", 1.0)
+    node = NodeAnim("bad_bone")
+    for i in range(10):
+        t = i / 9.0
+        v = (nan,) * 4 if i in (3, 4) else (0.0, 0.0, 0.0, 1.0)
+        node.rot.append((t, v))
+        node.scale.append((t, (1.0, 1.0, 1.0)))
+        node.trans.append((t, (0.0, 0.0, 0.0)))
+    anim.nodes.append(node)
+
+    snap = Animation(anim.id, anim.total_time)
+    sn = NodeAnim(node.bone)
+    sn.rot, sn.scale, sn.trans = list(node.rot), list(node.scale), list(node.trans)
+    snap.nodes.append(sn)
+
+    class FakeC3B:
+        @staticmethod
+        def has_anim_flags():
+            return True
+
+    try:
+        reduce_animation(anim, FakeC3B, math.radians(0.05), 0.001, 0.0001)
+        verify_animation(snap, anim)
+        check("減幀 + 驗證含 NaN 軌道不崩潰", True)
+    except ZeroDivisionError:
+        check("減幀 + 驗證含 NaN 軌道不崩潰", False, "ZeroDivisionError")
+
+    bad = nonfinite_anim_keys(type("C", (), {"anims": {0: [snap]}})())
+    check("nonfinite_anim_keys 找到壞骨頭", bad.get("bad_bone", 0) == 2, str(bad))
+    print()
+
+
 if __name__ == "__main__":
     for v in ((0, 3), (0, 4), (0, 6)):
         test_version(v)
     test_cli()
+    test_nan_animation()
     print("結果: %d passed, %d failed" % (PASS, FAIL))
     sys.exit(1 if FAIL else 0)

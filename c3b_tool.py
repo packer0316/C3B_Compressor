@@ -417,10 +417,14 @@ def quat_slerp(a, b, u):
     if dot < 0.0:
         b = tuple(-x for x in b)
         dot = -dot
-    if dot > 0.9995:  # 幾乎同向,退化為 nlerp
+    # 幾乎同向退化為 nlerp。條件寫成 not(<) 讓 NaN(來源資料損壞)也走這裡:
+    # 否則 min(1.0, nan) 會回傳 1.0,讓 theta=0、sin=0 而除以零
+    if not (dot < 0.9995):
         return quat_normalize(vec_lerp(a, b, u))
     theta = math.acos(min(1.0, dot))
     s = math.sin(theta)
+    if s < 1e-9:
+        return quat_normalize(vec_lerp(a, b, u))
     wa = math.sin((1.0 - u) * theta) / s
     wb = math.sin(u * theta) / s
     return tuple(wa * x + wb * y for x, y in zip(a, b))
@@ -432,6 +436,21 @@ def quat_angle(a, b):
     b = quat_normalize(b)
     dot = abs(sum(x * y for x, y in zip(a, b)))
     return 2.0 * math.acos(min(1.0, dot))
+
+
+def nonfinite_anim_keys(c3b):
+    """統計動畫中含 NaN/Inf 的關鍵幀:回傳 {骨頭名: 數量}。
+    這種資料是 fbx-conv 匯出時就壞掉的,引擎播放時該骨頭姿勢未定義。"""
+    bad = {}
+    for anims in c3b.anims.values():
+        for anim in anims:
+            for n in anim.nodes:
+                cnt = sum(1 for track in (n.rot, n.scale, n.trans)
+                          for _, v in track
+                          if any(not math.isfinite(x) for x in v))
+                if cnt:
+                    bad[n.bone] = bad.get(n.bone, 0) + cnt
+    return bad
 
 
 def rdp_reduce(keys, interp_fn, err_fn, tol):

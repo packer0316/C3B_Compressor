@@ -23,6 +23,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from c3b_tool import (
     parse_c3b, serialize_c3b, reduce_animation, quantize_floats, quantize_tuple,
     quat_normalize, strip_attributes, verify_animation, human, write_atomic,
+    nonfinite_anim_keys,
     Animation, NodeAnim, TYPE_MESHSKIN, TYPE_NAMES, BLEND_ATTRS,
 )
 
@@ -56,6 +57,13 @@ def compress_file(path, opt):
     c = parse_c3b(orig)
     logs.append("版本 %d.%d,%s,%d sections" % (c.version[0], c.version[1],
                                                  human(len(orig)), len(c.refs)))
+
+    bad = nonfinite_anim_keys(c)
+    if bad:
+        logs.append("[警告] 來源動畫含 %d 個 NaN/Inf 關鍵幀(骨頭:%s)"
+                    ",這是 fbx-conv 匯出時就損壞的資料,建議檢查原始 FBX"
+                    % (sum(bad.values()), ", ".join(sorted(bad)[:5])
+                       + ("…" if len(bad) > 5 else "")))
 
     # 1) 移除頂點屬性
     if opt.get("strip"):

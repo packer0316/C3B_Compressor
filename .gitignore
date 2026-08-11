@@ -32,6 +32,11 @@ dist/
 *.egg-info/
 *.egg
 
+# PyInstaller (buildRelease.bat)
+release/
+build_temp/
+*.spec
+
 # dotenv environment variable files
 .env
 

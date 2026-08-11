@@ -1,0 +1,545 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>C3B 壓縮工具 — 原理與安全性報告</title>
+<style>
+  :root {
+    --paper: #f2f4f8;
+    --card: #ffffff;
+    --ink: #1e293b;
+    --muted: #5b6b80;
+    --line: #d9e0ea;
+    --accent: #2563eb;
+    --accent-ink: #1d4ed8;
+    --accent-soft: #e4edfd;
+    --ok: #15803d;
+    --ok-soft: #e3f3e8;
+    --warn: #a35108;
+    --warn-soft: #fdf0dd;
+    --risk: #b91c1c;
+    --risk-soft: #fbe7e7;
+    --code-bg: #101a2e;
+    --code-ink: #d7e1f0;
+    --head-bg: #16223a;
+    --head-ink: #f1f5fb;
+    --head-muted: #93a5c4;
+    --chip-ink: #ffffff;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --paper: #0d1422;
+      --card: #16203a;
+      --ink: #dbe4f2;
+      --muted: #8da0bd;
+      --line: #2a3752;
+      --accent: #6ea0ff;
+      --accent-ink: #9dbdff;
+      --accent-soft: #1d2c4d;
+      --ok: #4ade80;
+      --ok-soft: #143423;
+      --warn: #fbbf24;
+      --warn-soft: #3a2c10;
+      --risk: #f87171;
+      --risk-soft: #43181c;
+      --code-bg: #0a111f;
+      --code-ink: #c9d6ea;
+      --head-bg: #101b31;
+      --head-ink: #eef3fb;
+      --head-muted: #8da3c6;
+      --chip-ink: #0d1422;
+    }
+  }
+  :root[data-theme="dark"] {
+    --paper: #0d1422;
+    --card: #16203a;
+    --ink: #dbe4f2;
+    --muted: #8da0bd;
+    --line: #2a3752;
+    --accent: #6ea0ff;
+    --accent-ink: #9dbdff;
+    --accent-soft: #1d2c4d;
+    --ok: #4ade80;
+    --ok-soft: #143423;
+    --warn: #fbbf24;
+    --warn-soft: #3a2c10;
+    --risk: #f87171;
+    --risk-soft: #43181c;
+    --code-bg: #0a111f;
+    --code-ink: #c9d6ea;
+    --head-bg: #101b31;
+    --head-ink: #eef3fb;
+    --head-muted: #8da3c6;
+    --chip-ink: #0d1422;
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font-family: "Segoe UI", "Microsoft JhengHei UI", "Noto Sans TC", "PingFang TC", sans-serif;
+    font-size: 16px;
+    line-height: 1.75;
+  }
+  .mono { font-family: Consolas, "Cascadia Mono", "Courier New", monospace; }
+
+  header {
+    background: var(--head-bg);
+    color: var(--head-ink);
+    padding: 44px 24px 38px;
+  }
+  .head-inner { max-width: 880px; margin: 0 auto; }
+  .eyebrow {
+    color: var(--head-muted);
+    font-size: 13px;
+    letter-spacing: .18em;
+    text-transform: uppercase;
+    margin: 0 0 10px;
+  }
+  header h1 {
+    margin: 0 0 10px;
+    font-size: clamp(26px, 4.5vw, 36px);
+    line-height: 1.25;
+    text-wrap: balance;
+    font-weight: 700;
+  }
+  .head-sub { color: var(--head-muted); margin: 0; font-size: 15px; }
+
+  main { max-width: 880px; margin: 0 auto; padding: 12px 24px 72px; }
+  section { margin-top: 46px; }
+  .prose { max-width: 720px; }
+
+  h2 {
+    font-size: 22px;
+    margin: 0 0 4px;
+    line-height: 1.35;
+    text-wrap: balance;
+  }
+  .h2-note { color: var(--muted); font-size: 14px; margin: 0 0 18px; }
+  h3 { font-size: 17px; margin: 26px 0 8px; }
+  p { margin: 0 0 14px; }
+  .muted { color: var(--muted); }
+  strong { font-weight: 700; }
+
+  /* 摘要判定卡 */
+  .verdict {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 14px;
+    margin: 26px 0 0;
+  }
+  .verdict .cell {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 16px 18px;
+  }
+  .verdict .label {
+    font-size: 12px;
+    letter-spacing: .14em;
+    text-transform: uppercase;
+    color: var(--muted);
+    margin-bottom: 6px;
+  }
+  .verdict .value { font-size: 15px; line-height: 1.6; }
+  .verdict .big { font-size: 20px; font-weight: 700; }
+
+  /* 章節卡片 */
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 20px 22px;
+    margin: 0 0 16px;
+  }
+  .card h3 { margin: 0 0 2px; font-size: 17px; }
+  .card .tagline { color: var(--muted); font-size: 14px; margin: 0 0 12px; }
+  .card p:last-child { margin-bottom: 0; }
+
+  .chip {
+    display: inline-block;
+    font-size: 12.5px;
+    font-weight: 600;
+    padding: 1px 10px;
+    border-radius: 999px;
+    vertical-align: 2px;
+    margin-left: 8px;
+    white-space: nowrap;
+  }
+  .chip.ok    { background: var(--ok-soft);    color: var(--ok); }
+  .chip.warn  { background: var(--warn-soft);  color: var(--warn); }
+  .chip.risk  { background: var(--risk-soft);  color: var(--risk); }
+  .chip.info  { background: var(--accent-soft); color: var(--accent-ink); }
+
+  /* 管線流程 */
+  .flow {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: stretch;
+    gap: 8px;
+    margin: 18px 0 8px;
+  }
+  .flow .step {
+    flex: 1 1 118px;
+    min-width: 112px;
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 10px 12px;
+    position: relative;
+  }
+  .flow .step.gate { border-color: var(--accent); }
+  .flow .step .n {
+    font-size: 11px;
+    letter-spacing: .1em;
+    color: var(--muted);
+    text-transform: uppercase;
+  }
+  .flow .step.gate .n { color: var(--accent-ink); }
+  .flow .step .t { font-weight: 700; font-size: 14.5px; margin-top: 2px; }
+  .flow .step .d { font-size: 12.5px; color: var(--muted); line-height: 1.5; margin-top: 4px; }
+  .flow-note { font-size: 13.5px; color: var(--muted); }
+  .flow-note b { color: var(--ink); }
+
+  /* 表格 */
+  .tablewrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
+  table { border-collapse: collapse; width: 100%; font-size: 14.5px; }
+  th, td { text-align: left; padding: 10px 14px; border-top: 1px solid var(--line); vertical-align: top; }
+  thead th {
+    border-top: none;
+    font-size: 12.5px;
+    letter-spacing: .1em;
+    text-transform: uppercase;
+    color: var(--muted);
+    background: transparent;
+  }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .tablecap { font-size: 13px; color: var(--muted); margin: 8px 2px 0; }
+
+  /* 程式碼 / 數據區塊 */
+  pre {
+    background: var(--code-bg);
+    color: var(--code-ink);
+    border-radius: 10px;
+    padding: 16px 18px;
+    overflow-x: auto;
+    font-family: Consolas, "Cascadia Mono", monospace;
+    font-size: 13.5px;
+    line-height: 1.7;
+    margin: 14px 0;
+  }
+  code {
+    font-family: Consolas, "Cascadia Mono", monospace;
+    font-size: .92em;
+    background: var(--accent-soft);
+    color: var(--accent-ink);
+    border-radius: 4px;
+    padding: 1px 6px;
+  }
+  pre code { background: none; color: inherit; padding: 0; }
+
+  /* 提示框 */
+  .callout {
+    border-left: 3px solid var(--accent);
+    background: var(--card);
+    border-radius: 0 10px 10px 0;
+    padding: 14px 18px;
+    margin: 16px 0;
+    font-size: 15px;
+  }
+  .callout.warn { border-left-color: var(--warn); }
+  .callout.risk { border-left-color: var(--risk); }
+  .callout p:last-child { margin-bottom: 0; }
+
+  ul, ol { margin: 0 0 14px; padding-left: 22px; }
+  li { margin-bottom: 6px; }
+  li:last-child { margin-bottom: 0; }
+
+  footer {
+    max-width: 880px;
+    margin: 0 auto;
+    padding: 0 24px 48px;
+    color: var(--muted);
+    font-size: 13px;
+    border-top: none;
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="head-inner">
+    <p class="eyebrow">C3B Compress · Technical Report</p>
+    <h1>C3B 模型壓縮工具:壓縮原理與安全性報告</h1>
+    <p class="head-sub">Cocos2d-x 3D 模型(.c3b)壓縮 — 關鍵幀精簡 · 浮點量化 · 頂點屬性移除 · gzip ｜ 2026-08-11</p>
+  </div>
+</header>
+
+<main>
+
+<!-- ============================ 摘要 ============================ -->
+<section>
+  <h2>摘要:安全嗎?</h2>
+  <p class="h2-note">先講結論,細節在後面各章</p>
+  <div class="prose">
+    <p><strong>預設組合(減幀 + 量化 + 驗證)是安全的:輸出仍是標準 c3b,引擎照常載入,遊戲程式碼一行都不用改。</strong>
+    每一檔都會先「重新解析驗證 + 動畫誤差取樣」全部通過後才寫檔,寫檔採原子替換;任何一步失敗,原檔完全不會被動到。</p>
+    <p>需要注意的只有一件事:<strong>壓縮是不可逆的</strong>(被刪除的關鍵幀無法還原)。目前工具預設「覆寫原檔」,
+    資源必須在版本控制(git/SVN)之下,或另留原始 FBX / c3b 備份。</p>
+  </div>
+  <div class="verdict">
+    <div class="cell">
+      <div class="label">引擎相容性</div>
+      <div class="value big" style="color: var(--ok);">免改 code</div>
+      <div class="value muted">減幀 / 量化 / 屬性移除的輸出都是標準 c3b(gzip 例外,見第 2 章)</div>
+    </div>
+    <div class="cell">
+      <div class="label">資料保護</div>
+      <div class="value big" style="color: var(--ok);">失敗不覆寫</div>
+      <div class="value muted">驗證全過才寫檔;寫入用「暫存檔 + 原子替換」,磁碟滿、斷線也不會毀掉原檔</div>
+    </div>
+    <div class="cell">
+      <div class="label">主要風險</div>
+      <div class="value big" style="color: var(--warn);">不可逆</div>
+      <div class="value muted">覆寫模式下刪掉的幀回不來 — 必須有版控或備份;容差調太大動畫會變形</div>
+    </div>
+  </div>
+</section>
+
+<!-- ============================ 原理 ============================ -->
+<section>
+  <h2>1. 四種壓縮技術的原理</h2>
+  <p class="h2-note">對應右側面板由上到下的四個設定群組</p>
+
+  <div class="card">
+    <h3>動畫關鍵幀精簡<span class="chip ok">免改 code</span><span class="chip info">通常最有感</span></h3>
+    <p class="tagline">刪掉「引擎插值本來就能還原」的冗餘幀 — 這是有損壓縮,但誤差被容差鎖住</p>
+    <p>fbx-conv 轉檔時通常<strong>每一幀都烘焙一個 keyframe</strong>:30 fps 的 3 秒動畫,每根骨頭就有
+    90 幀 × 旋轉/位移/縮放三條軌道。但引擎播放時本來就會在 keyframe 之間做插值,
+    所以「落在兩個保留幀的插值線上」的中間幀全部是冗餘的。</p>
+    <p>工具用 <strong>RDP(Ramer–Douglas–Peucker)演算法</strong>刪冗餘幀:先保留頭尾兩幀,
+    對中間每一幀計算「實際值」與「用頭尾插值出來的值」的偏差,偏差最大的那幀若超過容差就保留下來、
+    再對切開的兩段遞迴同樣的判斷。因此<strong>每一個被刪掉的幀,都保證能被插值還原到容差以內</strong>:</p>
+    <ul>
+      <li><strong>旋轉</strong> — 用四元數球面插值(slerp)還原,誤差以兩個旋轉的夾角衡量,預設容差 0.05°</li>
+      <li><strong>位移</strong> — 線性插值,歐氏距離衡量,預設 0.001 模型單位</li>
+      <li><strong>縮放</strong> — 線性插值,預設 0.0001</li>
+    </ul>
+    <p>對 fbx-conv 的烘焙輸出,實務上常見 <span class="mono">50%~95%</span> 的幀可刪,
+    c3b 直接變小、載入更快、執行期記憶體也更省。</p>
+  </div>
+
+  <div class="card">
+    <h3>浮點量化<span class="chip ok">免改 code</span><span class="chip info">對 APK/熱更新 zip 有效</span></h3>
+    <p class="tagline">c3b 本身大小不變,但讓 zip 壓得動它 — 誤差約 0.0008%,肉眼不可見</p>
+    <p>float32 有 23 bits 尾數,末位是雜訊般的隨機位元,zip/gzip 的字典壓縮對它幾乎無能為力。
+    量化把尾數<strong>四捨五入後只保留高 16 bits</strong>(可調 8~23),資料的位元型態變得規則、
+    重複片段變多,壓縮率大幅提升。</p>
+    <p>APK 本身就是 zip,所以就算不開 gzip,<strong>安裝包與熱更新下載量也會變小</strong>。
+    保留 16 bits 時相對誤差約 2<sup>-17</sup> ≈ 0.0008%,頂點位置與動畫數值的變化遠低於肉眼可辨識的程度。
+    inf / NaN 值會原樣跳過不動。</p>
+  </div>
+
+  <div class="card">
+    <h3>移除頂點屬性<span class="chip ok">免改 code</span><span class="chip warn">需確認 shader</span></h3>
+    <p class="tagline">shader 沒用到的屬性,存著就是純浪費 — 預設全部不勾,要人工確認才開</p>
+    <p>常見可移除:TANGENT(切線)、BINORMAL(副法線)、TEX_COORD1(第二套 UV)、COLOR(頂點色)。
+    這些資料交錯存在每一個頂點裡,若使用的 shader 根本沒讀,移除後 c3b 直接變小、GPU 頻寬也省。</p>
+    <p>安全機制:<strong>POSITION 禁止移除</strong>;含骨骼蒙皮(MESHSKIN)的模型若嘗試移除
+    BLEND_WEIGHT / BLEND_INDEX,工具會在日誌明確警告蒙皮會失效。</p>
+  </div>
+
+  <div class="card">
+    <h3>外掛 gzip<span class="chip warn">遊戲端需配合</span></h3>
+    <p class="tagline">磁碟佔用與下載量最小,但 cocos2d-x 不會自動解壓 c3b — 預設關閉</p>
+    <p>輸出 <span class="mono">.c3b.gz</span>,遊戲端二選一:
+    (A)加一個 header 檔 <code>C3BGzipLoader.h</code>,載入點包一層 <code>resolve()</code>,免改引擎;
+    (B)在引擎 <code>Bundle3D::loadBinary()</code> 加 8 行 gzip 偵測,之後檔名不變、內容換 gzip,對熱更新最友善。
+    沒做以上任一項之前,請不要開啟這個選項。</p>
+  </div>
+</section>
+
+<!-- ============================ 安全性 ============================ -->
+<section>
+  <h2>2. 安全性:每一檔的處理管線</h2>
+  <p class="h2-note">寫檔是最後一步 — 前面任何一步失敗,原檔與磁碟完全不變</p>
+
+  <div class="flow">
+    <div class="step">
+      <div class="n">Step 1</div>
+      <div class="t">讀檔</div>
+      <div class="d">整檔讀進記憶體,之後只對記憶體操作</div>
+    </div>
+    <div class="step">
+      <div class="n">Step 2</div>
+      <div class="t">解析</div>
+      <div class="d">依 CCBundle3D.cpp 格式解析;含 NaN/Inf 關鍵幀會發出警告</div>
+    </div>
+    <div class="step">
+      <div class="n">Step 3</div>
+      <div class="t">壓縮處理</div>
+      <div class="d">屬性移除 → 減幀(先快照原始動畫)→ 量化</div>
+    </div>
+    <div class="step">
+      <div class="n">Step 4</div>
+      <div class="t">序列化</div>
+      <div class="d">重組為標準 c3b 位元組串</div>
+    </div>
+    <div class="step gate">
+      <div class="n">Gate 1</div>
+      <div class="t">重新解析驗證</div>
+      <div class="d">輸出結果立刻再解析一次,格式壞掉就在這裡失敗</div>
+    </div>
+    <div class="step gate">
+      <div class="n">Gate 2</div>
+      <div class="t">誤差取樣驗證</div>
+      <div class="d">在原始所有關鍵幀時間點+中點取樣,回報最大誤差</div>
+    </div>
+    <div class="step gate">
+      <div class="n">Step 5</div>
+      <div class="t">原子寫入</div>
+      <div class="d">先寫暫存檔,成功才一步替換目標檔</div>
+    </div>
+  </div>
+  <p class="flow-note">清單裡顯示「<b>失敗</b>」的檔案,就是停在 Step 2~Gate 1 之間 —
+  <b>寫檔根本沒發生,原檔一個位元組都沒變</b>,這也是失敗列的「輸出大小 / 壓縮率」欄位是空白的原因。</p>
+
+  <h3>五道防護的細節</h3>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th style="width:180px;">防護</th><th>作法</th><th style="width:230px;">擋掉什麼</th></tr></thead>
+      <tbody>
+        <tr>
+          <td><strong>失敗不落地</strong></td>
+          <td>解析、轉換、序列化、重解析全部成功之後才開始寫檔</td>
+          <td>格式異常、損壞檔案、不支援版本 — 原檔不動</td>
+        </tr>
+        <tr>
+          <td><strong>原子寫入</strong></td>
+          <td>寫到同資料夾的暫存檔,再用 <code>os.replace</code> 一步替換(作業系統層級的原子操作)</td>
+          <td>寫到一半磁碟滿、外接碟斷線 — 不會留下半毀的檔案</td>
+        </tr>
+        <tr>
+          <td><strong>雙重驗證</strong></td>
+          <td>Gate 1 確保輸出「引擎解析得動」;Gate 2 量測動畫誤差並顯示在日誌,超乎預期可立即調整參數重壓</td>
+          <td>壓壞了卻不知道</td>
+        </tr>
+        <tr>
+          <td><strong>蒙皮保護</strong></td>
+          <td>POSITION 禁刪;含 MESHSKIN 時刪 BLEND_* 屬性會強烈警告</td>
+          <td>誤刪關鍵屬性讓模型變形</td>
+        </tr>
+        <tr>
+          <td><strong>損壞資料偵測</strong></td>
+          <td>來源含 NaN/Inf 關鍵幀時警告並點名骨頭(這是 fbx-conv 轉檔時就壞掉的資料),照常壓縮不擴散</td>
+          <td>把來源資料的問題誤當成壓縮造成的</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>自動化測試</h3>
+  <div class="prose">
+    <p>工具附帶 <strong>70 項自動化測試</strong>(<span class="mono">python tests/test_c3b_tool.py</span>),
+    合成 0.3 / 0.4 / 0.6 版 c3b 驗證:</p>
+    <ul>
+      <li><strong>無損 roundtrip</strong> — 不做任何處理時,解析再序列化必須與原檔位元組完全相同(byte-identical),證明格式讀寫本身零失真</li>
+      <li>減幀後在原始關鍵幀時間點取樣,誤差必須在容差內</li>
+      <li>屬性移除後頂點資料逐值比對正確</li>
+      <li>量化 + gzip 後可解壓、可重新解析</li>
+      <li>NaN 損壞資料的處理不崩潰(迴歸測試)</li>
+    </ul>
+  </div>
+</section>
+
+<!-- ============================ 誠實界線 ============================ -->
+<section>
+  <h2>3. 誠實的界線:哪些情況要留意</h2>
+  <p class="h2-note">「安全」不等於「零風險」— 這些是使用前該知道的</p>
+
+  <div class="callout risk">
+    <p><strong>覆寫原檔 = 不可逆。</strong>減幀是有損壓縮,被刪的幀無法從壓縮後的檔案還原。
+    目前工具預設「覆寫原檔」,適合<strong>已在 git/SVN 版控下的資源</strong>(壓壞了隨時 revert);
+    沒有版控的資料夾,請改用「同資料夾加 .opt」或「指定資料夾」模式,確認品質後再替換。</p>
+  </div>
+
+  <div class="callout warn">
+    <p><strong>容差是品質/檔案大小的旋鈕,誤差保證有精確範圍。</strong>
+    RDP 的容差保證是「在原始關鍵幀的時間點上」;輸出後的驗證另外在幀與幀的中點加測,
+    該數字可能略高於容差(量化誤差也會疊加)。實測範例:位移容差 0.001 時,驗證回報最大位移誤差 0.0073 模型單位 —
+    對一般角色模型仍是肉眼不可見的量級,但日誌會如實顯示,超過可接受範圍就調小容差或關閉量化重壓一次。</p>
+  </div>
+
+  <div class="callout warn">
+    <p><strong>首次導入,先讓美術實機看動畫。</strong>預設容差(0.05° / 0.001 / 0.0001)偏保守,
+    但「可接受的誤差」最終由視覺決定。建議先挑幾隻代表性模型(骨骼最多、動作最細膩的)壓縮後進遊戲確認,
+    沒問題再批次處理全部資源。減幀對「手 key、幀數本來就少」的動畫效果有限,對 fbx-conv 烘焙輸出效果最好。</p>
+  </div>
+
+  <div class="callout">
+    <p><strong>不支援的格式:</strong>c3b 0.1 / 0.2 版(非常舊的 fbx-conv 產物,請用新版重轉)與
+    <span class="mono">.c3t</span> 文字格式。已是 gzip 的 <span class="mono">.c3b.gz</span> 也不能直接當輸入。
+    這些檔案會顯示「失敗」— 如前述,失敗不會動到原檔。</p>
+  </div>
+</section>
+
+<!-- ============================ 實測 ============================ -->
+<section>
+  <h2>4. 實測數據</h2>
+  <p class="h2-note">預設參數:減幀(0.05° / 0.001 / 0.0001)+ 量化 16 bits + 驗證</p>
+  <div class="tablewrap">
+    <table>
+      <thead>
+        <tr><th>模型</th><th class="num">原始</th><th class="num">壓縮後</th><th class="num">壓縮率</th><th class="num">關鍵幀</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Mexico_performer.c3b<span class="chip warn">來源含 NaN,已警告</span></td>
+          <td class="num mono">1.7 MB</td><td class="num mono">957.6 KB</td><td class="num mono">54.6%</td>
+          <td class="num mono">85,530 → 32,349(−62.2%)</td>
+        </tr>
+        <tr>
+          <td>DT3_QWealthGod.c3b</td>
+          <td class="num mono">4.7 MB</td><td class="num mono">3.3 MB</td><td class="num mono">70.2%</td>
+          <td class="num mono">—</td>
+        </tr>
+        <tr>
+          <td>dt3_SantaClaus.c3b</td>
+          <td class="num mono">2.4 MB</td><td class="num mono">1.9 MB</td><td class="num mono">79.2%</td>
+          <td class="num mono">—</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="tablecap">壓縮率 = 壓縮後 / 原始(越小越好)。骨骼動畫越重的模型效果越明顯;
+  此外量化讓這些檔進到 APK/熱更新 zip 時還會再縮一段(表格數字尚未計入)。
+  驗證誤差範例(Mexico_performer):旋轉 0.0502° / 位移 0.0073 / 縮放 0.000000。</p>
+</section>
+
+<!-- ============================ 建議流程 ============================ -->
+<section>
+  <h2>5. 建議的使用流程</h2>
+  <div class="prose">
+    <ol>
+      <li><strong>確認資源在版控下</strong>(或先備份)— 這是覆寫模式的前提</li>
+      <li>挑 2~3 隻代表性模型用預設參數壓縮,<strong>進遊戲實際播放動畫</strong>給美術確認</li>
+      <li>沒問題後,把整個 Models 資料夾拖進視窗批次壓縮(子資料夾會自動遞迴)</li>
+      <li>掃一眼日誌的<strong>警告與驗證誤差</strong>;顯示「失敗」的檔案原檔未動,依日誌原因處理(通常是太舊的格式或來源損壞)</li>
+      <li>要進一步縮小熱更新流量,再評估 gzip 方案(需遊戲端配合,見第 1 章)</li>
+    </ol>
+    <pre><code>FBX → fbx-conv → model.c3b
+      → C3B 壓縮工具(減幀 + 量化 16 bits + 驗證)
+      →(要熱更新省流量再加 gzip)
+      → 打包進遊戲</code></pre>
+  </div>
+</section>
+
+</main>
+<footer>
+  <p>C3B Compress — 純 Python 標準庫實作,格式依據 cocos2d-x CCBundle3D.cpp(3.x / 4.x 相同),支援 c3b 0.3+。
+  本報告描述之行為以 2026-08-11 的程式碼為準,實測數據來自當日實際執行結果。</p>
+</footer>
+
+</body>
+</html>

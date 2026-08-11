@@ -7,6 +7,7 @@ c3b_gui.py — Cocos2d-x C3B 模型壓縮工具 圖形介面
 壓縮核心邏輯在 c3b_tool.py,本檔只負責 UI 與批次流程。
 """
 
+import collections
 import gzip
 import math
 import os
@@ -245,6 +246,12 @@ def enable_windows_drop(root, on_drop):
 
         old_procs = {}  # hwnd -> 原本的 wndproc 指標
 
+        # wndproc callback 執行當下,Tk 的 mainloop 正停在 Tcl_DoOneEvent 且已
+        # 釋放 GIL;此時從 callback 呼叫任何 tkinter/Tcl API(如 after_idle)
+        # 會讓 _tkinter 再巢狀切換 GIL 狀態,直接 fastfail 0xC0000409 閃退。
+        # 所以這裡只做純 Python 的 append,由主迴圈的 after 輪詢取件。
+        pending = collections.deque()
+
         def _handle(hwnd, msg, wparam, lparam):
             if msg == WM_DROPFILES:
                 hdrop = wintypes.HANDLE(wparam)
@@ -257,7 +264,7 @@ def enable_windows_drop(root, on_drop):
                     paths.append(buf.value)
                 shell32.DragFinish(hdrop)
                 if paths:
-                    root.after_idle(on_drop, paths)
+                    pending.append(paths)
                 return 0
             return user32.CallWindowProcW(old_procs[hwnd], hwnd, msg,
                                           wparam, lparam)
@@ -300,6 +307,14 @@ def enable_windows_drop(root, on_drop):
             old = set_wndproc(h, GWL_WNDPROC, proc)
             if old:
                 old_procs[h] = old
+
+        def _drain():
+            while pending:
+                on_drop(pending.popleft())
+            root.after(120, _drain)
+
+        if old_procs:
+            root.after(120, _drain)
         return bool(old_procs)
     except Exception:
         return False
